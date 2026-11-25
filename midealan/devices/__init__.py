@@ -1,5 +1,6 @@
 """Midea lan devices."""
 
+from collections.abc import Callable
 from importlib import import_module
 from typing import cast
 
@@ -26,6 +27,7 @@ def device_selector(
     manufacturer_code: str | None = None,
     cloud_name: str | None = None,
     cert_bundle: CertBundle | None = None,
+    cloud_sender: Callable[[bytes], bytes | None] | None = None,
 ) -> MideaDevice:
     """Select and load device."""
     try:
@@ -55,6 +57,9 @@ def device_selector(
         # construction; device subclasses forward MideaDeviceInitKwargs and do
         # not accept cert_bundle as a constructor argument.
         device.apply_cert_bundle(cert_bundle)
+        # Install the optional cloud transparent-control fallback the same way
+        # (also kept off the constructor so subclasses need not forward it).
+        device.set_cloud_sender(cloud_sender)
     except ModuleNotFoundError:
         device = None
     return cast("MideaDevice", device)

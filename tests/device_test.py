@@ -687,6 +687,56 @@ class TestMideaDevice:
         send_mock.assert_called_once()
         assert send_mock.call_args.kwargs["query"] is True
 
+    def test_set_cloud_sender(self) -> None:
+        """set_cloud_sender stores the fallback sender."""
+        assert self.device._cloud_sender is None
+        sender = MagicMock()
+        self.device.set_cloud_sender(sender)
+        assert self.device._cloud_sender is sender
+
+    def test_build_send_cloud_fallback(self) -> None:
+        """When LAN is unavailable, build_send routes via the cloud sender."""
+        cmd = MagicMock()
+        cmd.serialize.return_value = bytearray([0xAA, 0x0C])
+        reply = bytes([0xAA, 0x1E])
+        sender = MagicMock(return_value=reply)
+        self.device.set_cloud_sender(sender)
+        self.device._available = False
+        with (
+            patch.object(self.device, "send_message") as send_mock,
+            patch.object(self.device, "_dispatch_decoded_message") as dispatch_mock,
+        ):
+            self.device.build_send(cmd)
+        # The serialized frame goes to the cloud, the LAN path is skipped, and
+        # the decoded reply feeds the normal process_message pipeline.
+        sender.assert_called_once_with(bytes([0xAA, 0x0C]))
+        dispatch_mock.assert_called_once_with(reply)
+        send_mock.assert_not_called()
+
+    def test_build_send_cloud_fallback_no_reply(self) -> None:
+        """A None cloud reply dispatches nothing (sent, no synchronous answer)."""
+        cmd = MagicMock()
+        cmd.serialize.return_value = bytearray([0xAA, 0x0C])
+        sender = MagicMock(return_value=None)
+        self.device.set_cloud_sender(sender)
+        self.device._available = False
+        with patch.object(self.device, "_dispatch_decoded_message") as dispatch_mock:
+            self.device.build_send(cmd)
+        sender.assert_called_once()
+        dispatch_mock.assert_not_called()
+
+    def test_build_send_prefers_lan_when_available(self) -> None:
+        """A LAN-reachable device ignores the cloud sender."""
+        cmd = MagicMock()
+        cmd.serialize.return_value = bytearray([0xAA, 0x0C])
+        sender = MagicMock()
+        self.device.set_cloud_sender(sender)
+        self.device._available = True
+        with patch.object(self.device, "send_message") as send_mock:
+            self.device.build_send(cmd)
+        sender.assert_not_called()
+        send_mock.assert_called_once()
+
     def test_refresh_status(self) -> None:
         """Test refresh status."""
         with pytest.raises(NotImplementedError):

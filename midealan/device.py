@@ -222,6 +222,26 @@ class MideaDevice(threading.Thread):
         self._cert_bundle: CertBundle | None = None
         self._tls_enabled = False
         self._tls_codec: MSDatagram | None = None
+        # Optional cloud control fallback: when the LAN socket is unavailable
+        # (e.g. a udp_version>=4 "TLS" device whose data channel never answers),
+        # ``device_selector`` can inject a sender via ``set_cloud_sender`` that
+        # posts the same serialized frame to the Midea cloud transparent proxy
+        # and returns the decoded reply. See ``build_send``.
+        self._cloud_sender: Callable[[bytes], bytes | None] | None = None
+
+    def set_cloud_sender(
+        self,
+        sender: Callable[[bytes], bytes | None] | None,
+    ) -> None:
+        """Install the cloud transparent-control fallback sender.
+
+        ``device_selector`` calls this right after construction (next to
+        ``apply_cert_bundle``). The sender takes one serialized appliance frame
+        and returns the decoded reply frame (or None when the cloud held no
+        synchronous answer). It is used only as a fallback when the LAN socket
+        is unavailable, so a LAN-reachable device keeps using the socket.
+        """
+        self._cloud_sender = sender
 
     def apply_cert_bundle(self, cert_bundle: CertBundle | None) -> None:
         """Provision the udp_version>=4 "TLS" certificate bundle.
@@ -604,6 +624,15 @@ class MideaDevice(threading.Thread):
         """Serialize and send."""
         data = cmd.serialize()
         _LOGGER.debug("[%s] Sending: %s, query is %s", self._device_id, cmd, query)
+        # LAN-first fallback: when the device has no usable LAN connection but a
+        # cloud sender is installed, route the frame through the Midea cloud
+        # transparent proxy instead. A LAN-reachable device still uses the
+        # socket paths below unchanged.
+        if self._cloud_sender is not None and not self._available:
+            reply = self._cloud_sender(bytes(data))
+            if reply:
+                self._dispatch_decoded_message(bytes(reply))
+            return
         if self._tls_enabled:
             # The TLS transport CCM-wraps the bare appliance frame directly; it
             # does not use the ``5a5a0111`` V1 transport envelope (that wrapper

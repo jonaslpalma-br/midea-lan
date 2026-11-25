@@ -20,6 +20,7 @@ from midealan.cloud import (
     get_default_cloud,
     get_midea_cloud,
     get_preset_account_cloud,
+    make_cloud_sender,
 )
 from midealan.const import ProtocolVersion
 from midealan.device import (
@@ -49,6 +50,10 @@ class MideaCLI:
 
     session: aiohttp.ClientSession
     namespace: Namespace
+    # The last successfully logged-in user cloud, captured during key/cert
+    # provisioning so discover() can build a cloud transparent-control fallback
+    # sender without a second login. None until a user login succeeds.
+    _cloud: MideaCloud | None = None
 
     def _has_user_credentials(self) -> bool:
         """Return whether the user supplied their own cloud account.
@@ -95,6 +100,9 @@ class MideaCLI:
                 "Failed to authenticate to the cloud. Using only default keys.",
             )
             return default_keys
+        # Login succeeded: keep this cloud so discover() can reuse it to build a
+        # cloud transparent-control fallback sender (no second login).
+        self._cloud = cloud
         cloud_keys = await cloud.get_cloud_keys(device_id)
 
         return {**cloud_keys, **default_keys}
@@ -118,6 +126,9 @@ class MideaCLI:
         if not await cloud.login():
             _LOGGER.warning("Failed to authenticate to the cloud for cert apply.")
             return None
+        # Login succeeded: keep this cloud so discover() can reuse it to build a
+        # cloud transparent-control fallback sender (no second login).
+        self._cloud = cloud
         return await cloud.apply_cert()
 
     async def discover(self) -> list[MideaDevice]:
@@ -198,6 +209,19 @@ class MideaCLI:
                     else await self._get_keys(device["device_id"])
                 )
 
+            # When the user is logged in, install a cloud transparent-control
+            # fallback bound to this appliance and the running loop. build_send
+            # only uses it when the LAN socket is unavailable, so LAN-reachable
+            # devices are unaffected.
+            cloud_sender = (
+                make_cloud_sender(
+                    self._cloud,
+                    device["device_id"],
+                    asyncio.get_running_loop(),
+                )
+                if self._cloud is not None
+                else None
+            )
             for key in keys.values():
                 dev = device_selector(
                     name=device["device_id"],
@@ -218,6 +242,7 @@ class MideaCLI:
                     serial_number=device["sn"],
                     cloud_name=getattr(self.namespace, "cloud_name", None),
                     cert_bundle=cert_bundle,
+                    cloud_sender=cloud_sender,
                 )
                 _LOGGER.debug("Opening socket for device.")
                 if dev.connect():
@@ -618,12 +643,17 @@ class MideaCLI:
                 device_list[0].device_id,
                 device_list[0].device_type,
             )
-            device_list[0].set_attribute(
+            # Run the blocking device calls off the event loop. A cloud fallback
+            # sender bridges back to this loop via run_coroutine_threadsafe, so
+            # the device call must not occupy the loop thread itself (that would
+            # deadlock). to_thread is a no-op cost for the LAN path.
+            await asyncio.to_thread(
+                device_list[0].set_attribute,
                 self.namespace.attribute,
                 self._cast_attr_value(),
             )
             await asyncio.sleep(2)
-            device_list[0].refresh_status(True)
+            await asyncio.to_thread(device_list[0].refresh_status, True)
             _LOGGER.info("New device status:\n%s", device_list[0].attributes)
         finally:
             for dev in device_list:
